@@ -212,6 +212,12 @@ To run an existing agent CLI (Claude Code, Codex, Gemini CLI, mini-swe-agent, Op
 no round cap and the 500k budget metered at the model API, use the **Customized harness** track:
 [`own_agent/`](../own_agent/README.md). Its scores are reported apart from this one's.
 
+To run an agent that has its own loop, tools and CAD kernel as a program of its own, declare it
+as `[agents.<name>]` in `models.toml`, or in the git-ignored `models.local.toml`. It then runs
+through `harness/agent_bridge.py`: the task goes in, one STEP and a usage record come back, and
+`tools/bench.py` ranks it beside the models, marked ‡. Its code and transcripts never come into
+this repository. See [`AGENTS.md`](AGENTS.md).
+
 ## Several models at once: models.toml and tools/bench.py
 
 1. Put each key in `.env` at the repo root (`cp .env.example .env`). The file is git-ignored.

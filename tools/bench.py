@@ -194,8 +194,10 @@ def case_label(rec_or_path) -> str:
 
 def plan(reg: dict, names: list[str] | None, cases: list[Path], effort: str | None, R) -> list[dict]:
     """One row per model: the entry, its effort, its cases, and `skip` (why
-    it will not run) or None."""
+    it will not run) or None. A model whose spec names an [agents.<name>]
+    runs through harness/agent_bridge.py (row["agent"])."""
     from envs.common.episode import shows_images
+    from harness import agent_bridge, registry
     by_name = {m["name"]: m for m in reg["models"]}
     if names:
         unknown = [n for n in names if n not in by_name]
@@ -207,15 +209,32 @@ def plan(reg: dict, names: list[str] | None, cases: list[Path], effort: str | No
         chosen = [m for m in reg["models"] if m["enabled"]]
     rows = []
     for m in chosen:
-        row = {"entry": m, "name": m["name"], "model": m["model"], "cases": cases, "skip": None, "note": None}
-        try:
-            prefix, _, _ = R.split_model(m["model"])
-            row["effort"] = effort or m.get("effort") or R.top_effort(prefix)
-            R.check_effort(prefix, row["effort"])
-            row["skip"] = key_status(m["model"], R)
-        except SystemExit as e:
-            row["effort"], row["skip"] = None, str(e).splitlines()[0]
-        if not row["skip"] and not reads_images(m, R):
+        row = {"entry": m, "name": m["name"], "model": m["model"], "cases": cases, "skip": None, "note": None,
+               "agent": None}
+        ag = registry.agent_of(reg, m["model"])
+        if ag:
+            name, agent, model_id = ag
+            row["agent"], row["agent_label"] = name, agent.get("label") or name
+            # Its calls are priced at the list price of the model it called
+            # (price_for), unless the entry gives a price of its own.
+            if agent.get("bills") and not m.get("price") and not m.get("price_as"):
+                row["entry"] = m = {**m, "price_model": f"{agent['bills']}/{model_id}"}
+            row["effort"] = effort or m.get("effort")
+            if agent.get("efforts") and row["effort"] and row["effort"] not in agent["efforts"]:
+                row["skip"] = f"effort {row['effort']}: {name} takes {', '.join(agent['efforts'])}"
+            else:
+                row["skip"] = agent_bridge.check_agent(name, agent)
+            reads = m.get("images", agent["images"])
+        else:
+            try:
+                prefix, _, _ = R.split_model(m["model"])
+                row["effort"] = effort or m.get("effort") or R.top_effort(prefix)
+                R.check_effort(prefix, row["effort"])
+                row["skip"] = key_status(m["model"], R)
+            except SystemExit as e:
+                row["effort"], row["skip"] = None, str(e).splitlines()[0]
+            reads = None if row["skip"] else reads_images(m, R)
+        if not row["skip"] and not reads:
             text = [c for c in cases if not shows_images(c)]
             if not text:
                 row["skip"] = "reads no images, and every case shows images (try examples/task7)"
@@ -231,6 +250,22 @@ def plan(reg: dict, names: list[str] | None, cases: list[Path], effort: str | No
 def command(row: dict, out: Path, a, rep: int, cases_arg: list[str]) -> list[str]:
     m = row["entry"]
     stem = f"{row['name']}_r{rep}" if a.reps > 1 else row["name"]
+    if row.get("agent"):
+        # An outside agent: its own loop, through harness/agent_bridge.py. Its
+        # args go to the agent itself, after --.
+        cmd = [sys.executable, str(ROOT / "harness/agent_bridge.py"), "--model", m["model"],
+               "--cases", *cases_arg, "--out", str(out / f"{stem}.json"),
+               "--work", str(out / "work" / stem), "--workers", str(a.workers), "--rep", str(rep)]
+        if row["effort"]:
+            cmd += ["--effort", row["effort"]]
+        rounds = a.rounds or m.get("rounds")
+        if rounds:
+            cmd += ["--rounds", str(rounds)]
+        if a.models_file:
+            cmd += ["--models-file", str(a.models_file)]
+        if a.resume:
+            cmd += ["--resume"]
+        return cmd + (["--", *m["args"]] if m.get("args") else [])
     cmd = [sys.executable, str(ROOT / "harness/run.py"), "--model", m["model"],
            "--cases", *cases_arg, "--out", str(out / f"{stem}.json"),
            "--work", str(out / "work" / stem), "--workers", str(a.workers), "--rep", str(rep)]
@@ -270,6 +305,11 @@ def price_for(entry: dict, table: dict) -> tuple[object, str | None]:
     if entry.get("price_as"):
         p = _listed(entry["price_as"], table)
         return (p, f"imputed: {entry['price_as']}'s list price") if p else (None, None)
+    if entry.get("price_model"):
+        # An outside agent's calls, at the list price of the model it called
+        # ([agents.<name>] bills): what the calls cost, not an imputation.
+        p = _listed(entry["price_model"], table)
+        return (p, f"tools/prices.json ({entry['price_model']})") if p else (None, None)
     p = _listed(entry["model"], table)
     return (p, "tools/prices.json") if p else (None, None)
 
@@ -415,12 +455,19 @@ def model_row(m: dict, files: list[Path], table: dict, tiers: dict | None = None
     spend only. cost/solved: the resolved episodes' cost over those that
     scored NEAR or above (cost-of-pass); inf when none did."""
     recs, effort = [], None
+    agent_versions: dict[str, int] = {}
+    agent_limits = None
     for i, f in enumerate(files):
         if f.exists():
             data = json.loads(f.read_text())
             effort = effort or data.get("effort")
             for r in data.get("cases", []):
                 recs.append((r, data.get("started")))
+                info = r.get("agent_info") or {}
+                if info.get("version"):
+                    v = info["version"] + ("+dirty" if info.get("dirty") else "")
+                    agent_versions[v] = agent_versions.get(v, 0) + 1
+                agent_limits = agent_limits or r.get("agent_limits")
     # The price frozen in bench.json at run time (price_for), unless
     # --reprice; a bench.json from before that froze only models.toml prices.
     price, source = (m.get("price"), m.get("price_from") or ("models.toml" if m.get("price") else None))
@@ -474,6 +521,10 @@ def model_row(m: dict, files: list[Path], table: dict, tiers: dict | None = None
     first = in_effect(price) or {}
     return {
         "name": m["name"], "model": m["model"], "effort": effort,
+        # an outside agent (harness/agent_bridge.py): its own loop, tools and prompts
+        "agent": m.get("agent"), "agent_label": m.get("agent_label"),
+        "agent_versions": agent_versions or None, "agent_limits": agent_limits,
+        "shown": m["name"] + (" ‡" if m.get("agent") else ""),
         "score": statistics.fmean(values) if values else None,
         "score_ci": interval(done, lambda cs: statistics.fmean(c["score"] for c in cs)),
         "complete": bool(values) and pending == 0 and missing == 0,
@@ -603,7 +654,7 @@ def leaderboard(out: Path, reprice: bool = False) -> tuple[str, dict]:
                 partial = "" if g["n"] == len(case_pairs) else f" ({g['n']})"
                 cells += f" {g['gap']:+.3f}{partial} |"
         share = f" ({r['reasoning_share']:.0%} reasoning)" if r["reasoning_share"] is not None else ""
-        lines.append(f"| {i} | {r['name']} | {r['effort'] or '-'} | {score} | {_ci(r['score_ci'])} |{cells} "
+        lines.append(f"| {i} | {r['shown']} | {r['effort'] or '-'} | {score} | {_ci(r['score_ci'])} |{cells} "
                      f"{r['near']}/{r['resolved']} | {r['no_answer']} | {r['pending'] + r['missing']} | {size} | "
                      f"{cost} | {_solved_cell(r)} | {_num(r['model_s_median'], 0, ' s')} | "
                      f"{_num(r['output_per_case'])}{share} |")
@@ -613,8 +664,19 @@ def leaderboard(out: Path, reprice: bool = False) -> tuple[str, dict]:
                      "infrastructure errors, not yet scored, or never run) count as neither 0 nor a score; "
                      "finish them with `--out <this dir> --resume`.")
     for r in rows:
+        if r["agent"]:
+            ver = ", ".join(f"{v} ({n} episodes)" if len(r["agent_versions"]) > 1 else v
+                            for v, n in r["agent_versions"].items()) if r["agent_versions"] else "version not reported"
+            lim = r["agent_limits"] or {}
+            given = ", ".join(f"{k.replace('_', ' ')} {v:g}" for k, v in lim.items() if v is not None)
+            notes.append(f"{r['shown']}: {r['agent_label'] or r['agent']}'s own agent and harness ({ver}), run "
+                         f"through harness/agent_bridge.py: the same cases, inputs and scorer as the rows without "
+                         f"‡, but its own loop, tools, prompts and limits ({given or 'not reported'}), not this "
+                         f"repo's 60 rounds and 500k-token budget. Its tokens and seconds are as it reported them; "
+                         f"sandbox s/case is its tool time. A comparison of systems, not of models.")
         if r["failed"]:
-            notes.append(f"{r['name']}: harness/run.py {r['failed']} (see {r['name']}.log)")
+            notes.append(f"{r['name']}: {'harness/agent_bridge.py' if r['agent'] else 'harness/run.py'} "
+                         f"{r['failed']} (see {r['name']}.log)")
         if r["note"]:
             notes.append(f"{r['name']}: {r['note']}")
         if r["price_from"] is None and r["resolved"]:
@@ -636,7 +698,7 @@ def leaderboard(out: Path, reprice: bool = False) -> tuple[str, dict]:
                       if r["currency"] != "USD" and r["spend_native"] is not None else "")
             spend = _money(r["spend"], "USD") + native + _flags(r) if r["spend"] is not None else "-"
             lines.append(
-                f"| {r['name']} | {r['price_from'] or 'unknown'} | {spend} | {_num(r['input_per_case'])} | "
+                f"| {r['shown']} | {r['price_from'] or 'unknown'} | {spend} | {_num(r['input_per_case'])} | "
                 f"{_num(None if r['cache_hit'] is None else 100 * r['cache_hit'], 0, ' %')} | "
                 f"{_num(r['output_per_case'])} | {_num(r['calls_per_case'], 1)} | {r['calls_failed']} | "
                 f"{r['usage_unknown']} | {r['truncated']} | {_num(r['retries_per_case'], 1)} | "
@@ -663,7 +725,7 @@ def leaderboard(out: Path, reprice: bool = False) -> tuple[str, dict]:
         lines += ["", "![score against model time per case](pareto_time.svg)"]
     labels = sorted({c for r in rows for c in r["per_case"]})
     if rows and labels:
-        lines += ["", "## Per case", "", "| case | tier | " + " | ".join(r["name"] for r in rows) + " |",
+        lines += ["", "## Per case", "", "| case | tier | " + " | ".join(r["shown"] for r in rows) + " |",
                   "|---|---|" + "---|" * len(rows)]
         for c in labels:
             cells = []
@@ -767,8 +829,11 @@ def pareto_svg(rows: list[dict], key: str, label: str, fmt, better: str = "cheap
     standalone SVG: a point per model, labelled, the frontier filled and
     joined. None when fewer than one model has both. Models at 0 (mock) are
     named in the caption, not plotted on a log axis."""
-    pts = [(r[key], r["score"], r["name"]) for r in rows if r.get(key) and r["score"] is not None]
-    zero = [r["name"] for r in rows if r.get(key) == 0 and r["score"] is not None]
+    # the effort beside the name: one model at two efforts is two points
+    def shown(r: dict) -> str:
+        return (r.get("shown") or r["name"]) + (f" ({r['effort']})" if r.get("effort") else "")
+    pts = [(r[key], r["score"], shown(r)) for r in rows if r.get(key) and r["score"] is not None]
+    zero = [shown(r) for r in rows if r.get(key) == 0 and r["score"] is not None]
     if not pts:
         return None
     W, H, L, R, T, B = 640, 420, 64, 24, 60, 56
@@ -922,7 +987,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(cases)} cases from {' '.join(a.cases)}"
           + (f" ({', '.join(f'{n} {t}' for t, n in by_tier.items() if n)})" if any(by_tier.values()) else "")
           + (f", {selection}" if selection else "")
-          + f"; models from {reg['file'] or '(no models.toml)'}")
+          + f"; models from {reg['file'] or '(no models.toml)'}"
+          + (f" + {reg['local_file'].name}" if reg.get("local_file") else ""))
     for r in rows:
         state = f"skip: {r['skip']}" if r["skip"] else (
             f"run  {r['model']}  effort {r['effort'] or '-'}  {len(r['cases'])} cases"
@@ -933,7 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not todo:
         raise SystemExit("nothing to run: set a key in .env (see .env.example), or name a model with --models")
-    if os.environ.get("CADENV_LOCAL") != "1":
+    if os.environ.get("CADENV_LOCAL") != "1" and any(not r["agent"] for r in todo):
+        # An outside agent runs no code in this repo's sandbox: only the models do.
         from envs.common.sandbox import DOCKER_IMAGE, _docker_ready
         if not _docker_ready():
             raise SystemExit(f"the sandbox image {DOCKER_IMAGE} is not there, or Docker is not running. "
@@ -980,7 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
         price, source = ((old["price"], old.get("price_from")) if old.get("price") is not None
                          else price_for(m, table))
         record(r["name"], model=m["model"], effort=r["effort"], price=price, price_from=source,
-               price_as=m.get("price_as"), n_cases=len(r["cases"]), files=[f"{s}.json" for s in stems],
+               price_as=m.get("price_as"), price_model=m.get("price_model"), agent=r["agent"],
+               agent_label=r.get("agent_label"), n_cases=len(r["cases"]), files=[f"{s}.json" for s in stems],
                skip=r["skip"], note=r["note"], failed=None)
 
     live = a.jobs == 1

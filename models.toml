@@ -12,6 +12,11 @@
 #   openrouter/<id>  OPENROUTER_API_KEY             (any model OpenRouter serves)
 #   opencode/<id>    OPENCODE_ZEN_API_KEY
 #
+# An outside agent (its own loop, tools and prompts, run as a program of its own
+# through harness/agent_bridge.py) is an [agents.<name>] table: docs/AGENTS.md.
+# One that lives on this machine only goes in models.local.toml (git-ignored),
+# which is laid over this file.
+#
 # Any other OpenAI-compatible /chat/completions endpoint is a [providers.<name>]
 # table below; its models are then <name>/<model id>. The fields
 # (harness/registry.py PROVIDER_FIELDS):

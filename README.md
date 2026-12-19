@@ -154,6 +154,8 @@ figures that `tools/core_score.py` prints can differ from upstream's.
 
 - [`docs/RUNNING.md`](docs/RUNNING.md): providers, flags, clocks, `models.toml` and
   `tools/bench.py`, and running your own agent.
+- [`docs/AGENTS.md`](docs/AGENTS.md): an outside agent (its own loop and tools) on these cases,
+  through `harness/agent_bridge.py`.
 - [`docs/METRICS.md`](docs/METRICS.md): every metric, and the cost, token and time figures.
 - [`docs/CASE_FORMAT.md`](docs/CASE_FORMAT.md): a case and a submission.
 - `envs/<task>/TASK.md`: the prompt each task gives the model.

@@ -10,3 +10,6 @@ results/*
 
 research_notes/
 reports/
+
+# Agents and models that live on this machine only (harness/registry.py): paths, private agents
+models.local.toml

@@ -2825,7 +2825,11 @@ def main() -> int:
     if a.rounds is None and a.token_budget is None:
         raise SystemExit("an episode needs a limit: --token-budget N, or --rounds N with --token-budget 0")
 
-    load_registry(a.models_file)
+    reg = load_registry(a.models_file)
+    from harness.registry import agent_of
+    if agent_of(reg, a.model):
+        raise SystemExit(f"--model {a.model}: {a.model.split('/')[0]} is an outside agent ([agents.<name>]), with "
+                         f"its own loop: run it with harness/agent_bridge.py, or tools/bench.py")
     prefix, prov, model_id = split_model(a.model)
     defaulted = a.effort is None
     if defaulted:

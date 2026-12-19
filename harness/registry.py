@@ -2,13 +2,21 @@
 keys in .env.
 
 models.toml (repo root; BENCHCAD_MODELS or --models-file names another) has
-two parts:
+three parts:
 
   [providers.<name>]   an OpenAI-compatible /chat/completions endpoint the
                        harness does not have built in. The model spec is then
                        <name>/<model id>, e.g. sarvam/sarvam-105b.
+  [agents.<name>]      an outside agent: a program with its own loop, tools and
+                       prompts, which harness/agent_bridge.py runs once per case
+                       (docs/AGENTS.md). The model spec is then <name>/<model id>.
   [[models]]           the models tools/bench.py runs: a label, a spec, and
                        what to run it with.
+
+models.local.toml (repo root, git-ignored), when there is one and the default
+models file is in use, is laid over it: its providers and agents are added
+(a name in both takes the local table), its [[models]] appended. It is where
+an agent that lives on this machine only is declared, with its paths.
 
 .env (repo root, git-ignored) holds KEY=value lines. A variable already set in
 the environment wins over the file; the file never prints or records a value.
@@ -25,10 +33,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_FILE = ROOT / "models.toml"
+LOCAL_MODELS_FILE = ROOT / "models.local.toml"
 MODELS_FILE_ENV = "BENCHCAD_MODELS"
 ENV_FILE = ROOT / ".env"
-# Set to 1, .env is not read: the test suite sets it (tests/conftest.py), so
-# a developer's real keys never reach a test that expects them to be missing.
+# Set to 1, neither .env nor models.local.toml is read: the test suite sets it
+# (tests/conftest.py), so a developer's real keys never reach a test that
+# expects them to be missing, and their local agents never reach its tables.
 NO_DOTENV = "BENCHCAD_NO_DOTENV"
 
 # What a [providers.<name>] table may hold. Anything else is refused, so a
@@ -49,6 +59,22 @@ PROVIDER_FIELDS = {
     "note",            # free text
 }
 TOKEN_PARAMS = ("max_tokens", "max_completion_tokens")
+# What an [agents.<name>] table may hold (harness/agent_bridge.py, docs/AGENTS.md).
+# command, cwd and private_dir may name environment variables as ${NAME}
+# (.env included); they are read when the agent runs, never stored.
+AGENT_FIELDS = {
+    "command",      # the program and its first arguments; the bridge adds --task, --work, ... (required)
+    "cwd",          # the directory it runs in (default: the repo root)
+    "key_env",      # variables it needs set (its API keys): checked before a run, never recorded
+    "private_dir",  # where the agent keeps its own files (transcripts, traces); default ~/.benchcad/agents/<name>
+    "timeout_s",    # wall seconds one case may take before it is stopped (default 3600)
+    "images",       # true: the agent reads images (default false: only tasks that show none run)
+    "efforts",      # the effort levels it takes; the last is its default
+    "bills",        # the provider whose list price its calls are priced at (tools/prices.json <bills>/<model id>)
+    "label",        # how the leaderboard names it
+    "note",         # free text
+}
+AGENT_TIMEOUT_S = 3600
 MODEL_FIELDS = {"name", "model", "enabled", "effort", "images", "max_tokens", "context_tokens",
                 "rounds", "price", "price_as", "args", "note"}
 # A price, per 1M tokens: input (uncached), cached (cache reads), output,
@@ -160,6 +186,40 @@ def _provider(src: str, name: str, t) -> dict:
     return out
 
 
+def _agent(src: str, name: str, t) -> dict:
+    where = f"{src} [agents.{name}]"
+    if not isinstance(t, dict):
+        _fail(where, "must be a table")
+    if not NAME.fullmatch(name):
+        _fail(where, "an agent name is lower-case letters, digits, - and _")
+    unknown = sorted(set(t) - AGENT_FIELDS)
+    if unknown:
+        _fail(where, f"unknown field {', '.join(unknown)}; the fields are {', '.join(sorted(AGENT_FIELDS))}")
+    cmd = t.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+        _fail(where, "command is a list of strings, e.g. [\"${MY_AGENT_PYTHON}\", \"bench_adapter.py\"]")
+    keys = t.get("key_env", [])
+    keys = [keys] if isinstance(keys, str) else keys
+    if not isinstance(keys, list) or not all(isinstance(k, str) and ENV_NAME.fullmatch(k) for k in keys):
+        _fail(where, "key_env is a variable name, or a list of them")
+    out = {"command": list(cmd), "key_env": tuple(keys),
+           "timeout_s": _int(f"{where} timeout_s", t.get("timeout_s", AGENT_TIMEOUT_S)),
+           "images": _bool(f"{where} images", t.get("images", False))}
+    for k in ("cwd", "private_dir", "label", "note", "bills"):
+        if k in t:
+            if not isinstance(t[k], str) or not t[k]:
+                _fail(where, f"{k} is a string")
+            out[k] = t[k]
+    if "bills" in out and not NAME.fullmatch(out["bills"]):
+        _fail(where, "bills is a provider name, e.g. \"anthropic\"")
+    if "efforts" in t:
+        e = t["efforts"]
+        if not isinstance(e, list) or not e or not all(isinstance(x, str) and x for x in e):
+            _fail(where, "efforts is a list of level names, lowest first, e.g. [\"low\", \"medium\", \"high\"]")
+        out["efforts"] = tuple(e)
+    return out
+
+
 def price_entry(where: str, p) -> dict:
     """One price, checked: per 1M tokens, its currency (USD by default), and
     the days it holds when it holds for a while."""
@@ -226,35 +286,89 @@ def _model(src: str, i: int, t) -> dict:
     return out
 
 
-def load(path: str | Path | None = None) -> dict:
-    """{"file", "providers": {name: options}, "models": [entries]} from the
-    models file; empty when there is none and none was asked for by name."""
-    p = models_file(path)
-    if not p.is_file():
-        if path or os.environ.get(MODELS_FILE_ENV):
-            raise RegistryError(f"{p}: no such models file")
-        return {"file": None, "providers": {}, "models": []}
+def _read(p: Path) -> dict:
+    """One models file's providers, agents and models, each checked."""
     try:
         data = tomllib.loads(p.read_text())
     except tomllib.TOMLDecodeError as e:
         raise RegistryError(f"{p}: {e}") from None
-    unknown = sorted(set(data) - {"providers", "models"})
+    unknown = sorted(set(data) - {"providers", "agents", "models"})
     if unknown:
-        _fail(str(p), f"unknown section {', '.join(unknown)}; the file has [providers.<name>] and [[models]]")
+        _fail(str(p), f"unknown section {', '.join(unknown)}; the file has [providers.<name>], "
+                      f"[agents.<name>] and [[models]]")
     provs = data.get("providers", {})
     if not isinstance(provs, dict):
         _fail(str(p), "providers must be tables, [providers.<name>]")
+    agents = data.get("agents", {})
+    if not isinstance(agents, dict):
+        _fail(str(p), "agents must be tables, [agents.<name>]")
     models = data.get("models", [])
     if not isinstance(models, list):
         _fail(str(p), "models must be a list of tables, [[models]]")
-    out = {"file": p, "providers": {n: _provider(str(p), n, t) for n, t in provs.items()},
-           "models": [_model(str(p), i, t) for i, t in enumerate(models)]}
+    return {"providers": {n: _provider(str(p), n, t) for n, t in provs.items()},
+            "agents": {n: _agent(str(p), n, t) for n, t in agents.items()},
+            "models": [_model(str(p), i, t) for i, t in enumerate(models)]}
+
+
+def load(path: str | Path | None = None) -> dict:
+    """{"file", "local_file", "providers": {name: options}, "agents": {name:
+    options}, "models": [entries]} from the models file, with
+    models.local.toml laid over the default one; empty when there is none and
+    none was asked for by name."""
+    p = models_file(path)
+    default = not path and not os.environ.get(MODELS_FILE_ENV)
+    local = (LOCAL_MODELS_FILE if default and LOCAL_MODELS_FILE.is_file()
+             and os.environ.get(NO_DOTENV) != "1" else None)
+    if not p.is_file():
+        if not default:
+            raise RegistryError(f"{p}: no such models file")
+        out = {"file": None, "providers": {}, "agents": {}, "models": []}
+    else:
+        out = {"file": p, **_read(p)}
+    out["local_file"] = local
+    if local:
+        more = _read(local)
+        out["providers"] = {**out["providers"], **more["providers"]}
+        out["agents"] = {**out["agents"], **more["agents"]}
+        out["models"] = out["models"] + more["models"]
+    where = " + ".join(str(f) for f in (out["file"], local) if f) or "models.toml"
+    both = sorted(set(out["providers"]) & set(out["agents"]))
+    if both:
+        _fail(where, f"{', '.join(both)}: a name is a provider or an agent, not both (it is the model spec's prefix)")
     seen: set[str] = set()
     for m in out["models"]:
         if m["name"] in seen:
-            _fail(str(p), f"two models are named {m['name']!r}; names must differ (they name the results files)")
+            _fail(where, f"two models are named {m['name']!r}; names must differ (they name the results files)")
         seen.add(m["name"])
     return out
+
+
+def agent_of(reg: dict, spec: str) -> tuple[str, dict, str] | None:
+    """(agent name, its table, model id) when `spec` is <agent>/<model id> for
+    an [agents.<name>] of `reg`, else None (a provider's model)."""
+    name, sep, model = spec.partition("/")
+    if sep and model and name in (reg.get("agents") or {}):
+        return name, reg["agents"][name], model
+    return None
+
+
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand(value: str, environ=None) -> tuple[str, list[str]]:
+    """`value` with each ${NAME} replaced by the variable's value, and the
+    names that are not set (left in place). ~ at the start is the home dir."""
+    environ = os.environ if environ is None else environ
+    missing: list[str] = []
+
+    def sub(m):
+        v = environ.get(m.group(1))
+        if not v:
+            missing.append(m.group(1))
+            return m.group(0)
+        return v
+    out = _VAR.sub(sub, value)
+    return (os.path.expanduser(out) if out.startswith("~") else out), missing
 
 
 def merge(base: dict, more: dict) -> dict:
